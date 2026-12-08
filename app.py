@@ -63,8 +63,10 @@ def fpl_get(path):
 
 POS_MAP     = {1:"GKP", 2:"DEF", 3:"MID", 4:"FWD"}
 FIX_WEIGHTS = [0.35, 0.25, 0.20, 0.12, 0.08]
-CS_PTS      = {"GKP":6, "DEF":6, "MID":1, "FWD":0}
-DEF_THRESH  = {"DEF":10, "MID":12, "FWD":None, "GKP":None}
+CS_PTS      = {"GKP":4, "DEF":4, "MID":1, "FWD":0}   # FPL clean sheet points
+DEF_THRESH  = {"DEF":10, "MID":12, "FWD":None, "GKP":None}   # defensive contributions per match for 2 pts
+EUROPEAN_CLUBS = {"Arsenal", "Man City", "Man Utd", "Aston Villa", "Liverpool",
+                  "Bournemouth", "Sunderland", "Crystal Palace", "Brighton"}
 
 def shirt_url(code):
     return f"https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_{code}-110.png"
@@ -205,20 +207,27 @@ def get_bgw_set(fix_map, current_gw):
     return bgw
 
 def build_team_stats(players_raw):
-    """Per-team attacking/defensive strength from season player totals."""
+    """Per-team attacking/defensive strength from season player totals.
+
+    Goals and xG are summed over every player (each goal is credited once).
+    Goals conceded and xGC are summed over GOALKEEPERS only: every outfield
+    player also carries the goals conceded while he was on the pitch, so
+    summing all players counted each goal ~11 times. One keeper is on the
+    pitch at a time, so keeper minutes / 90 also gives matches played.
+    """
     from collections import defaultdict
-    raw = defaultdict(lambda: {"goals":0, "conceded":0, "xg":0.0, "xgc":0.0, "games":0})
+    raw = defaultdict(lambda: {"goals":0, "conceded":0, "xg":0.0, "xgc":0.0, "gk_mins":0})
     for p in players_raw.values():
         tid = p["team"]
+        raw[tid]["goals"] += p.get("goals_scored", 0)
+        raw[tid]["xg"]    += float(p.get("expected_goals") or 0)
         if POS_MAP.get(p["element_type"]) == "GKP":
-            raw[tid]["games"] = max(raw[tid]["games"], max(1, round(p.get("minutes",0)/90)))
-        raw[tid]["goals"]    += p.get("goals_scored", 0)
-        raw[tid]["conceded"] += p.get("goals_conceded", 0)
-        raw[tid]["xg"]       += float(p.get("expected_goals") or 0)
-        raw[tid]["xgc"]      += float(p.get("expected_goals_conceded") or 0)
+            raw[tid]["gk_mins"]  += p.get("minutes", 0) or 0
+            raw[tid]["conceded"] += p.get("goals_conceded", 0) or 0
+            raw[tid]["xgc"]      += float(p.get("expected_goals_conceded") or 0)
     result = {}
     for tid, s in raw.items():
-        g = max(s["games"], 1)
+        g = max(round(s["gk_mins"] / 90), 1)
         result[tid] = {
             "goals_pg":    round(s["goals"]    / g, 2),
             "conceded_pg": round(s["conceded"] / g, 2),
@@ -495,18 +504,12 @@ def enrich(p_raw, teams, fix_map, dgw_map, team_stats, pick=None):
 
     # ── Rotation risk ──────────────────────────────────────────────────────
     # Two signals: European competition membership + fixture congestion
-    # European clubs 2024/25 — UCL, UEL, UECL participants (by FPL short name)
-    EUROPEAN_CLUBS = {
-        # Champions League
-        "Man City", "Arsenal", "Liverpool", "Aston Villa",
-        # Europa League
-        "Man Utd", "Chelsea", "Spurs", "Rangers",
-        # Conference League
-        "Chelsea",   # already in EL but some years split
-    }
-    # Match against team short name
-    team_short = teams.get(team_id, {}).get("short_name", "")
-    in_europe  = team_short in EUROPEAN_CLUBS
+    # European clubs 2026/27 (FPL team "name" field). UCL: Arsenal, Man City,
+    # Man Utd, Aston Villa, Liverpool. UEL: Bournemouth, Sunderland, Crystal
+    # Palace. UECL: Brighton. The old code compared against short_name ("MCI"),
+    # so it never matched any club.
+    team_name_full = teams.get(team_id, {}).get("name", "")
+    in_europe  = team_name_full in EUROPEAN_CLUBS
 
     # Fixture congestion: count fixtures in next 6 GWs from fix_map
     # Normal = 6 (one per GW). 7+ implies at least one midweek game not in FPL
@@ -621,8 +624,15 @@ def enrich(p_raw, teams, fix_map, dgw_map, team_stats, pick=None):
     bps_total    = _f("bps")
     bps_per_game = round(bps_total / starts_raw, 2) if starts_raw > 0 else 0.0
     def_threshold = DEF_THRESH.get(pos)
-    def_contrib_norm = (min(bps_per_game / def_threshold, 1.5) / 1.5
-                        if def_threshold and bps_per_game > 0 else 0.0)
+    # Defensive contributions per start, from the API's own field. The 10/12
+    # thresholds apply to defensive contributions, not BPS; fall back to the
+    # old BPS proxy only if the API does not send the field.
+    if "defensive_contribution" in p_raw:
+        dc_per_start = (_f("defensive_contribution") / starts_raw) if starts_raw > 0 else 0.0
+    else:
+        dc_per_start = bps_per_game
+    def_contrib_norm = (min(dc_per_start / def_threshold, 1.5) / 1.5
+                        if def_threshold and dc_per_start > 0 else 0.0)
 
     # ── Expected clean sheets ──────────────────────────────────────────────
     # Three-factor model:
@@ -2915,6 +2925,11 @@ def squad_builder():
 def _open_browser():
     time.sleep(1.2)
     webbrowser.open("http://localhost:5000")
+
+# ── Rebuilt core (fixture feed, maths, optimiser) under /api/v2 ─────────────
+from api_v2 import bp as _v2_bp
+app.register_blueprint(_v2_bp)
+
 
 if __name__ == "__main__":
     print("\n" + "="*50)
