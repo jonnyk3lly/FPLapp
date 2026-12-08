@@ -80,7 +80,10 @@ def _pseudo_raw(e, rows):
 
 def old_model(bootstrap, fixtures, histories, t):
     try:
-        import app as old
+        main = sys.modules.get("__main__")
+        old = sys.modules.get("app") or (main if hasattr(main, "enrich") else None)
+        if old is None:
+            import app as old
     except Exception as e:                     # old app not importable: skip the comparison
         print("old model skipped:", e, file=sys.stderr)
         return None

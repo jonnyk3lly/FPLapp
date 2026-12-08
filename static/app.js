@@ -409,10 +409,10 @@ function renderDashboard(data) {
 
   // Grouped tab navigation
   const TAB_GROUPS = [
-    { label: "Team",        key: "team",       tabs: [["myteam","My Team"],["squadbuilder","Squad Builder"]] },
-    { label: "Transfers",   key: "transfers",  tabs: [["seasonplanner","Season Planner"],["transfers","Transfers"],["planner","GW Planner"],["chips","Chip Advisor"]] },
-    { label: "Intelligence",key: "intel",      tabs: [["rankings","Rankings"],["scout","Scout"],["runin","Run-in"],["fixtures","Fixtures"]] },
-    { label: "Analysis",    key: "analysis",   tabs: [["history","GW History"],["backtest","Backtest"],["seasonreview","Season Review"],["panel","Panel"],["transfers_impact","Transfer Impact"],["scoreboard","Flag Scoreboard"]] },
+    { label: "Team",     key: "team",     tabs: [["myteam2","My Team"],["seasonplanner","Season Planner"],["squadbuilder2","Squad Builder"]] },
+    { label: "Players",  key: "players",  tabs: [["players2","Players"],["fixtures2","Fixtures"]] },
+    { label: "Analysis", key: "analysis", tabs: [["modelcheck","Model Check"],["history","GW History"],["seasonreview","Season Review"]] },
+    { label: "Legacy",   key: "legacy",   tabs: [["myteam","Old My Team"],["transfers","Transfers"],["planner","GW Planner"],["chips","Chip Advisor"],["rankings","Rankings"],["scout","Scout"],["runin","Run-in"],["fixtures","Old Fixtures"],["squadbuilder","Old Squad Builder"],["backtest","Backtest"],["panel","Panel"],["transfers_impact","Transfer Impact"],["scoreboard","Flag Scoreboard"]] },
   ];
   window._TAB_GROUPS = TAB_GROUPS;
   renderGroupedTabs(TAB_GROUPS, "team");
@@ -426,6 +426,7 @@ function renderDashboard(data) {
   renderHistory(data.gw_history, data.squad, data.all_players, m);
   renderPlanner(data.squad, data.all_players, data.transfers, data.dgw_summary||{}, data.bgw_gws||[], m);
   if (window.SeasonPlanner) SeasonPlanner.mount(el("tab-seasonplanner"), m, (data.squad||[]).map(p => p.id));
+  if (window.V2) V2.mount(m, (data.squad||[]).map(p => p.id));
   renderBacktestShell();
   renderSeasonReviewShell(m.team_id);
   renderSquadBuilderShell(m);
@@ -451,6 +452,7 @@ function switchTab(id) {
   });
   window._activeTab = id;
   if (id === "seasonplanner" && window.SeasonPlanner) SeasonPlanner.open();
+  if (window.V2) V2.open(id);
 }
 
 function renderGroupedTabs(groups, activeGroupKey) {

@@ -77,3 +77,28 @@ def test_planner_route_and_saved_plans(client, tmp_path, monkeypatch):
     r = client.post("/api/v2/planner", json={"team_id": 123, "plan_horizon": 3, "plan": saved["A"]})
     assert next(g for g in r.get_json()["board"] if g["gw"] == 17)["chip"] == "bench_boost"
     assert set(client.delete("/api/v2/plans?team_id=123&name=A").get_json()) == {"B", "C"}
+
+
+def test_fixture_ticker(client):
+    body = client.get("/api/v2/fixtures").get_json()
+    ars = body["ticker"]["ARS"]
+    cells = [c for g in body["gws"] for c in ars[str(g)]]
+    assert cells and all(0 < c["cs"] < 1 and c["xg_for"] > 0 for c in cells)
+    assert body["names"]["ARS"] == "Arsenal"
+
+
+def test_myteam_route(client):
+    body = client.post("/api/v2/myteam", json={"team_id": 123}).get_json()
+    assert len(body["players"]) == 15 and sum(p["xi"] for p in body["players"]) == 11
+    assert sum(p["captain"] for p in body["players"]) == 1
+    cap = next(p for p in body["players"] if p["captain"])
+    assert cap["xpts_next"] == max(p["xpts_next"] for p in body["players"] if p["xi"])
+    assert body["captains"][0]["id"] == cap["id"]
+
+
+def test_replay_route(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_v2, "REPLAY_FILE", str(tmp_path / "replay.json"))
+    assert client.get("/api/v2/replay").get_json()["summary"] is None
+    rep = client.post("/api/v2/replay", json={"from": 10, "with_old": False}).get_json()
+    assert rep["summary"]["new xPts"]["pearson"] is not None
+    assert client.get("/api/v2/replay").get_json()["to"] == 14

@@ -62,7 +62,11 @@ def _players(st):
             continue
         out.append({"id": e["id"], "name": e["web_name"], "pos": m["pos"], "team": e["team"],
                     "team_name": teams[e["team"]]["short_name"], "price": e["now_cost"],
-                    "xpts": m["xpts"], "minutes": m["minutes"], "rates": m["rates"]})
+                    "xpts": m["xpts"], "minutes": m["minutes"], "rates": m["rates"],
+                    "status": e.get("status"), "chance": e.get("chance_of_playing_next_round"),
+                    "news": e.get("news") or "", "ownership": float(e.get("selected_by_percent") or 0),
+                    "form": float(e.get("form") or 0), "total_points": e.get("total_points", 0),
+                    "season_minutes": e.get("minutes", 0)})
     return out
 
 
@@ -81,7 +85,23 @@ def fixtures_view():
     moves = [{**m, "home": teams[fx[m["fixture"]]["team_h"]], "away": teams[fx[m["fixture"]]["team_a"]]}
              for m in st["cal"]["moves"]]
     clubs = {teams[tid]: by_gw for tid, by_gw in st["cal"]["teams"].items()}
-    return jsonify({"gw": st["gw"], "feed": st["cal"]["feed"], "moves": moves, "clubs": clubs})
+    # Ticker: each club's fixtures per GW with chance played, expected goals
+    # for and against, and clean-sheet chance (Poisson P(0)).
+    from math import exp
+    ticker = {teams[t]: {g: [] for g in st["gws"]} for t in teams}
+    for fid, by_gw in st["cal"]["probs"].items():
+        f = fx[fid]
+        for g, p in by_gw.items():
+            if g not in st["gws"]:
+                continue
+            for team, opp, home in ((f["team_h"], f["team_a"], True), (f["team_a"], f["team_h"], False)):
+                lam_for, lam_against, _ = M.fixture_lambdas(team, opp, home, st["strengths"])
+                ticker[teams[team]][g].append({"opp": teams[opp], "home": home, "p": round(p, 3),
+                                               "xg_for": round(lam_for, 2), "xg_against": round(lam_against, 2),
+                                               "cs": round(exp(-lam_against), 3)})
+    names = {t["short_name"]: t["name"] for t in st["boot"]["teams"]}
+    return jsonify({"gw": st["gw"], "gws": st["gws"], "feed": st["cal"]["feed"], "moves": moves,
+                    "clubs": clubs, "ticker": ticker, "names": names})
 
 
 @bp.post("/refresh_fixtures")
@@ -213,3 +233,80 @@ def plans_delete():
         plans.get(team, {}).pop(name, None)
         _save_plans(plans)
     return jsonify(plans.get(team, {}))
+
+
+# ── My Team (next gameweek) ──────────────────────────────────────────────────
+
+@bp.post("/myteam")
+def myteam_view():
+    body = request.get_json(force=True) or {}
+    st = _state(6)
+    if body.get("team_id"):
+        owned, bank = _my_squad(st["boot"], body["team_id"])
+    elif body.get("squad"):
+        owned, bank = [int(i) for i in body["squad"]], int(body.get("bank", 0))
+    else:
+        return jsonify({"error": "Give team_id or squad"}), 400
+    players = {p["id"]: p for p in _players(st)}
+    gw, gws = st["gws"][0], st["gws"]
+    xp = lambda i, g=gw: players[i]["xpts"].get(g, 0.0)
+    pos_of = {i: players[i]["pos"] for i in owned}
+    xi = P.best_xi(owned, xp, pos_of) or []
+    teams = {t["id"]: t["short_name"] for t in st["boot"]["teams"]}
+    rows = []
+    for i in owned:
+        p = players[i]
+        fx = st["model"][i]["fixtures"]
+        nxt = [{"opp": teams[v["opp"]], "home": v["home"], "p": st["cal"]["probs"].get(fid, {}).get(gw, 0),
+                "xpts": v["xpts"], "components": v["components"]}
+               for fid, v in fx.items() if st["cal"]["probs"].get(fid, {}).get(gw)]
+        alerts = []
+        for g in gws:
+            c = st["cal"]["teams"].get(p["team"], {}).get(g, {})
+            if c.get("p_blank", 0) >= 0.05:
+                alerts.append({"gw": g, "kind": "blank", "p": c["p_blank"]})
+            if c.get("p_double", 0) >= 0.05:
+                alerts.append({"gw": g, "kind": "double", "p": c["p_double"]})
+        rows.append({**{k: p[k] for k in ("id", "name", "pos", "team_name", "price", "status", "chance", "news",
+                                            "ownership", "form", "minutes")},
+                     "xpts_next": round(xp(i), 2), "xpts_6": round(sum(xp(i, g) for g in gws), 2),
+                     "xpts": p["xpts"], "xi": i in xi, "next": nxt, "alerts": alerts})
+    captains = sorted((r for r in rows if r["xi"]), key=lambda r: -r["xpts_next"])
+    cap = captains[0]["id"] if captains else None
+    for r in rows:
+        r["captain"] = r["id"] == cap
+    order = {"GKP": 0, "DEF": 1, "MID": 2, "FWD": 3}
+    rows.sort(key=lambda r: (not r["xi"], order[r["pos"]], -r["xpts_next"]))
+    total = sum(r["xpts_next"] for r in rows if r["xi"]) + (captains[0]["xpts_next"] if captains else 0)
+    return jsonify({"gw": gw, "gws": gws, "bank": bank, "players": rows, "xi_xpts": round(total, 2),
+                    "captains": [{"id": r["id"], "name": r["name"], "xpts": r["xpts_next"]} for r in captains[:5]],
+                    "bench_xpts": round(sum(r["xpts_next"] for r in rows if not r["xi"]), 2),
+                    "feed": st["cal"]["feed"]})
+
+
+# ── Model check (replay of past gameweeks) ───────────────────────────────────
+
+REPLAY_FILE = os.path.join(S.DATA_DIR, "replay_report.json")
+
+
+@bp.get("/replay")
+def replay_get():
+    if not os.path.exists(REPLAY_FILE):
+        return jsonify({"summary": None})
+    with open(REPLAY_FILE) as fh:
+        return jsonify(json.load(fh))
+
+
+@bp.post("/replay")
+def replay_run():
+    import replay as R
+    body = request.get_json(force=True) or {}
+    boot, fixtures = C.bootstrap(), C.fixtures()
+    last = C.last_finished_gw(boot)
+    gw_from = int(body.get("from") or max(2, last - 9))
+    rep = R.replay(boot, fixtures, C.histories(boot), gw_from, last, with_old=bool(body.get("with_old", True)))
+    rep["run_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    os.makedirs(os.path.dirname(REPLAY_FILE), exist_ok=True)
+    with open(REPLAY_FILE, "w") as fh:
+        json.dump(rep, fh)
+    return jsonify(rep)

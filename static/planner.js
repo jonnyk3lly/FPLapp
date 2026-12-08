@@ -256,6 +256,6 @@
       loadPlans().then(render);
       render();
     },
-    open() { if (!S.data && !S.busy) calculate(); },
+    open() { if (S.host && S.meta && !S.data && !S.busy) calculate(); },
   };
 })();
