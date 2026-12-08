@@ -410,7 +410,7 @@ function renderDashboard(data) {
   // Grouped tab navigation
   const TAB_GROUPS = [
     { label: "Team",        key: "team",       tabs: [["myteam","My Team"],["squadbuilder","Squad Builder"]] },
-    { label: "Transfers",   key: "transfers",  tabs: [["transfers","Transfers"],["planner","GW Planner"],["chips","Chip Advisor"]] },
+    { label: "Transfers",   key: "transfers",  tabs: [["seasonplanner","Season Planner"],["transfers","Transfers"],["planner","GW Planner"],["chips","Chip Advisor"]] },
     { label: "Intelligence",key: "intel",      tabs: [["rankings","Rankings"],["scout","Scout"],["runin","Run-in"],["fixtures","Fixtures"]] },
     { label: "Analysis",    key: "analysis",   tabs: [["history","GW History"],["backtest","Backtest"],["seasonreview","Season Review"],["panel","Panel"],["transfers_impact","Transfer Impact"],["scoreboard","Flag Scoreboard"]] },
   ];
@@ -425,6 +425,7 @@ function renderDashboard(data) {
   renderChips(data.chip_analysis, m);
   renderHistory(data.gw_history, data.squad, data.all_players, m);
   renderPlanner(data.squad, data.all_players, data.transfers, data.dgw_summary||{}, data.bgw_gws||[], m);
+  if (window.SeasonPlanner) SeasonPlanner.mount(el("tab-seasonplanner"), m, (data.squad||[]).map(p => p.id));
   renderBacktestShell();
   renderSeasonReviewShell(m.team_id);
   renderSquadBuilderShell(m);
@@ -449,6 +450,7 @@ function switchTab(id) {
     b.classList.toggle("active", b.dataset.tab === id);
   });
   window._activeTab = id;
+  if (id === "seasonplanner" && window.SeasonPlanner) SeasonPlanner.open();
 }
 
 function renderGroupedTabs(groups, activeGroupKey) {

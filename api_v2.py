@@ -4,7 +4,11 @@ GET  /api/v2/fixtures            P(fixture in GW), club blank/double chances, pr
 POST /api/v2/refresh_fixtures    pull cup and European fixtures now
 GET  /api/v2/xpts?horizon=6      expected points per player per GW (+ next-GW breakdown)
 POST /api/v2/optimise            squad builder / transfer planner (see fplcore/optimiser.py)
+POST /api/v2/planner             season planner board to GW38 (see fplcore/planner.py)
+GET/POST/DELETE /api/v2/plans    saved plans per team, in data/plans.json
 """
+import json
+import os
 import threading
 import time
 
@@ -15,6 +19,8 @@ from fplcore import fixtures as FX
 from fplcore import fpl_client as C
 from fplcore import maths as M
 from fplcore import optimiser as O
+from fplcore import planner as P
+from fplcore import settings as S
 
 bp = Blueprint("v2", __name__, url_prefix="/api/v2")
 _memo = {"key": None, "data": None, "ts": 0}
@@ -123,3 +129,87 @@ def optimise_view():
         for step in opt["plan"]:
             step["names"] = {i: names[i]["name"] for i in step["squad"] + step.get("out", []) if i in names}
     return jsonify(res)
+
+
+# ── Season planner ───────────────────────────────────────────────────────────
+
+def _my_squad(boot, team_id):
+    """Current squad and bank from the last finished GW's picks (the public API
+    shows moves made since only after the next deadline)."""
+    last = C.last_finished_gw(boot)
+    picks = C.entry_picks(int(team_id), last)
+    return [p["element"] for p in picks["picks"]], picks.get("entry_history", {}).get("bank", 0)
+
+
+@bp.post("/planner")
+def planner_view():
+    body = request.get_json(force=True) or {}
+    _maybe_refresh_feed()
+    boot, fixtures = C.bootstrap(), C.fixtures()
+    hist = C.histories(boot)
+    ext = FX.load_external()
+    if body.get("team_id"):
+        owned, bank = _my_squad(boot, body["team_id"])
+    elif body.get("squad"):
+        owned, bank = [int(i) for i in body["squad"]], int(body.get("bank", 0))
+    else:
+        return jsonify({"error": "Give team_id or squad"}), 400
+    if "bank" in body and body["bank"] is not None:
+        bank = int(body["bank"])
+    board = P.build_board(boot, fixtures, hist, ext, owned, bank=bank,
+                          free_transfers=int(body.get("free_transfers") or 1),
+                          plan_horizon=int(body.get("plan_horizon") or 6), plan=body.get("plan") or {})
+    board["players"] = [{"id": e["id"], "name": e["web_name"], "pos": "GDMF"[e["element_type"] - 1],
+                         "team": e["team"], "price": e["now_cost"]} for e in boot["elements"]]
+    board["teams"] = {t["id"]: t["short_name"] for t in boot["teams"]}
+    return jsonify(board)
+
+
+PLANS_FILE = os.path.join(S.DATA_DIR, "plans.json")
+
+
+def _load_plans():
+    if not os.path.exists(PLANS_FILE):
+        return {}
+    with open(PLANS_FILE) as fh:
+        return json.load(fh)
+
+
+def _save_plans(plans):
+    os.makedirs(os.path.dirname(PLANS_FILE), exist_ok=True)
+    tmp = PLANS_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(plans, fh, indent=1)
+    os.replace(tmp, PLANS_FILE)
+
+
+@bp.get("/plans")
+def plans_list():
+    team = str(request.args.get("team_id", ""))
+    return jsonify(_load_plans().get(team, {}))
+
+
+@bp.post("/plans")
+def plans_save():
+    body = request.get_json(force=True) or {}
+    team, name = str(body.get("team_id", "")), (body.get("name") or "").strip()[:40]
+    if not team or not name:
+        return jsonify({"error": "team_id and name are needed"}), 400
+    with _lock:
+        plans = _load_plans()
+        team_plans = plans.setdefault(team, {})
+        if name not in team_plans and len(team_plans) >= 3:
+            return jsonify({"error": "Three plans per team: delete one first"}), 400
+        team_plans[name] = {**(body.get("plan") or {}), "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _save_plans(plans)
+    return jsonify(team_plans)
+
+
+@bp.delete("/plans")
+def plans_delete():
+    team, name = str(request.args.get("team_id", "")), request.args.get("name", "")
+    with _lock:
+        plans = _load_plans()
+        plans.get(team, {}).pop(name, None)
+        _save_plans(plans)
+    return jsonify(plans.get(team, {}))

@@ -17,6 +17,10 @@ from fplcore.scoring import SCORING
 TEAM_NAMES = ["Arsenal", "Aston Villa", "Bournemouth", "Brentford", "Brighton", "Burnley", "Chelsea",
               "Crystal Palace", "Everton", "Fulham", "Leeds", "Liverpool", "Man City", "Man Utd",
               "Newcastle", "Nott'm Forest", "Spurs", "Sunderland", "West Ham", "Wolves"]
+SHORT = {"Arsenal": "ARS", "Aston Villa": "AVL", "Bournemouth": "BOU", "Brentford": "BRE", "Brighton": "BHA",
+         "Burnley": "BUR", "Chelsea": "CHE", "Crystal Palace": "CRY", "Everton": "EVE", "Fulham": "FUL",
+         "Leeds": "LEE", "Liverpool": "LIV", "Man City": "MCI", "Man Utd": "MUN", "Newcastle": "NEW",
+         "Nott'm Forest": "NFO", "Spurs": "TOT", "Sunderland": "SUN", "West Ham": "WHU", "Wolves": "WOL"}
 SHAPE = [("GKP", 2), ("DEF", 8), ("MID", 9), ("FWD", 6)]
 START = datetime(2026, 8, 14, 17, 30, tzinfo=timezone.utc)
 
@@ -68,7 +72,7 @@ def make_season(seed=7, finished_gws=14, postponed=True):
     for t, name in enumerate(TEAM_NAMES, 1):
         q = att[t] / dfn[t]
         sr = int(1000 + 300 * min(max((q - 0.6) / 1.0, 0), 1))
-        teams.append({"id": t, "name": name, "short_name": name[:3].upper(), "code": t,
+        teams.append({"id": t, "name": name, "short_name": SHORT[name], "code": t,
                       "strength": 2 + round(2 * min(max((q - 0.6) / 1.0, 0), 1)),
                       "strength_overall_home": sr + 20, "strength_overall_away": sr - 20})
 
@@ -90,7 +94,7 @@ def make_season(seed=7, finished_gws=14, postponed=True):
                 share_a = {"GKP": 0.005, "DEF": 0.05, "MID": 0.10, "FWD": 0.08}[pos] * rng.uniform(0.4, 1.6)
                 dc_rate = {"GKP": 0.0, "DEF": 9.5, "MID": 8.0, "FWD": 3.0}[pos] * rng.uniform(0.6, 1.4)
                 players.append({"id": pid, "team": t, "pos": pos, "p_start": p_start, "sg": share_g,
-                                "sa": share_a, "dc": dc_rate, "name": f"{TEAM_NAMES[t-1][:3]}{pos}{j+1}"})
+                                "sa": share_a, "dc": dc_rate, "name": f"{SHORT[TEAM_NAMES[t-1]]}-{pos[0]}{j+1}"})
                 pid += 1
 
     sched = round_robin(nT)

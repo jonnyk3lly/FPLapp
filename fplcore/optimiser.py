@@ -34,6 +34,10 @@ DEFAULTS = {
     "price_bands": [],           # [{"pos","min_price","max_price","min_count","max_count"}], prices in tenths
     "bench_boost_gw": None,
     "triple_captain_gw": None,
+    "wildcard_gw": None,         # rolling mode: that GW's moves are free
+    "free_hit_gw": None,         # rolling mode: a one-week squad, real squad back after
+    "forced_moves": {},          # rolling mode: {gw: {"in": [ids], "out": [ids]}} always made
+    "only_forced": False,        # rolling mode: make no moves except the forced ones
     "options": 1,                # up to 3 squads, each excluding the one before
     "pool_per_position": S.POOL_PER_POSITION,
     "time_limit": S.SOLVER_TIME_LIMIT,
@@ -66,6 +70,8 @@ def _pool(players, gws, owned, o):
     """Keep the best `pool_per_position` per position by horizon xPts, plus
     every owned and locked player. Speed only: the rest cannot make the XI."""
     keep = set(owned) | set(o["locks"])
+    for mv in (o["forced_moves"] or {}).values():
+        keep |= set(mv.get("in", []))
     banned = set(o["bans"])
     team_of = {p["id"]: p["team"] for p in players}
     clash = [i for i in o["locks"] if i in banned or team_of.get(i) in o["banned_teams"]]
@@ -128,6 +134,10 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
     ids = [p["id"] for p in pool]
     prob = pulp.LpProblem("fpl", pulp.LpMaximize)
     T = range(len(gws))
+    t_of = {g: t for t, g in enumerate(gws)}
+    t_wc = t_of.get(o["wildcard_gw"]) if rolling else None
+    t_fh = t_of.get(o["free_hit_gw"]) if rolling else None
+    forced = {t_of[int(g)]: mv for g, mv in (o["forced_moves"] or {}).items() if int(g) in t_of}
 
     if rolling:
         s = {(i, t): pulp.LpVariable(f"s_{i}_{t}", cat="Binary") for i in ids for t in T}
@@ -139,6 +149,9 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
     else:
         one = {i: pulp.LpVariable(f"s_{i}", cat="Binary") for i in ids}
         s = {(i, t): one[i] for i in ids for t in T}
+    # The squad that plays each GW: the real one, or the Free Hit squad.
+    fh = {i: pulp.LpVariable(f"fh_{i}", cat="Binary") for i in ids} if t_fh is not None else {}
+    play = {(i, t): (fh[i] if t == t_fh else s[i, t]) for i in ids for t in T}
     x = {(i, t): pulp.LpVariable(f"x_{i}_{t}", cat="Binary") for i in ids for t in T}
     c = {(i, t): pulp.LpVariable(f"c_{i}_{t}", cat="Binary") for i in ids for t in T}
 
@@ -150,28 +163,32 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
         cap_mult = 2.0 if o["triple_captain_gw"] == g else 1.0
         for i in ids:
             xp = by_id[i]["xpts"].get(g, 0.0)
-            obj.append(w * xp * ((1 - bw) * x[i, t] + bw * s[i, t] + cap_mult * c[i, t]))
+            obj.append(w * xp * ((1 - bw) * x[i, t] + bw * play[i, t] + cap_mult * c[i, t]))
         if rolling:
             obj.append(-w * HIT_COST * hits[t])
     prob += pulp.lpSum(obj)
 
-    # ── Squad rules, every GW ───────────────────────────────────────────────
-    for t in T:
+    def squad_rules(sq, with_locks):
         for pos, n in SQUAD_SHAPE.items():
-            prob += pulp.lpSum(s[i, t] for i in ids if by_id[i]["pos"] == pos) == n
+            prob.addConstraint(pulp.lpSum(sq(i) for i in ids if by_id[i]["pos"] == pos) == n)
         for team in {by_id[i]["team"] for i in ids}:
-            prob += pulp.lpSum(s[i, t] for i in ids if by_id[i]["team"] == team) <= o["max_per_club"]
+            prob.addConstraint(pulp.lpSum(sq(i) for i in ids if by_id[i]["team"] == team) <= o["max_per_club"])
+        if not with_locks:
+            return
         for i in o["locks"]:
             if i in by_id:
-                prob += s[i, t] == 1
+                prob.addConstraint(sq(i) == 1)
         for band in o["price_bands"]:
             members = [i for i in ids if by_id[i]["pos"] == band.get("pos", by_id[i]["pos"])
                        and band.get("min_price", 0) <= by_id[i]["price"] <= band.get("max_price", 10 ** 6)]
             if band.get("min_count") is not None:
-                prob += pulp.lpSum(s[i, t] for i in members) >= band["min_count"]
+                prob.addConstraint(pulp.lpSum(sq(i) for i in members) >= band["min_count"])
             if band.get("max_count") is not None:
-                prob += pulp.lpSum(s[i, t] for i in members) <= band["max_count"]
-        # XI and captain
+                prob.addConstraint(pulp.lpSum(sq(i) for i in members) <= band["max_count"])
+
+    # ── Squad rules, every GW (and for the Free Hit squad) ──────────────────
+    for t in T:
+        squad_rules(lambda i, t=t: s[i, t], True)
         prob += pulp.lpSum(x[i, t] for i in ids) == 11
         for pos, (lo, hi) in XI_LIMITS.items():
             xs = pulp.lpSum(x[i, t] for i in ids if by_id[i]["pos"] == pos)
@@ -179,8 +196,10 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
             prob += xs <= hi
         prob += pulp.lpSum(c[i, t] for i in ids) == 1
         for i in ids:
-            prob += x[i, t] <= s[i, t]
+            prob += x[i, t] <= play[i, t]
             prob += c[i, t] <= x[i, t]
+    if fh:
+        squad_rules(lambda i: fh[i], False)
 
     # ── Money and transfers ─────────────────────────────────────────────────
     cost = {i: (sell[i] if i in sell else by_id[i]["price"]) for i in ids}
@@ -191,16 +210,38 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
                 prev = (1 if i in owned_set else 0) if t == 0 else s[i, t - 1]
                 prob += s[i, t] == prev + buy[i, t] - sel[i, t]
                 prob += buy[i, t] + sel[i, t] <= 1
+            mv = forced.get(t, {})
+            for i in mv.get("in", []):
+                if i not in by_id:
+                    raise OptimiserError(f"Pencilled-in player {i} is not available")
+                prob += buy[i, t] == 1
+            for i in mv.get("out", []):
+                if i not in by_id:
+                    raise OptimiserError(f"Pencilled-out player {i} is not in the squad")
+                prob += sel[i, t] == 1
+            if o["only_forced"] or t == t_fh:
+                for i in ids:
+                    if i not in mv.get("in", []):
+                        prob += buy[i, t] == 0
+                    if i not in mv.get("out", []):
+                        prob += sel[i, t] == 0
             prev_bank = o["bank"] if t == 0 else bank[t - 1]
             prob += bank[t] == prev_bank + pulp.lpSum(cost[i] * sel[i, t] for i in ids) \
                 - pulp.lpSum(by_id[i]["price"] * buy[i, t] for i in ids)
             n_moves = pulp.lpSum(buy[i, t] for i in ids)
-            prob += hits[t] >= n_moves - ft[t]
+            if t == t_wc:
+                prob += hits[t] == 0                 # wildcard: every move free
+            else:
+                prob += hits[t] >= n_moves - ft[t]
             if t == 0:
                 prob += ft[t] == min(int(o["free_transfers"]), MAX_FREE_TRANSFERS)
             else:
-                prob += ft[t] <= ft[t - 1] - pulp.lpSum(buy[i, t - 1] for i in ids) + hits[t - 1] + 1
+                used = 0 if t - 1 == t_wc else pulp.lpSum(buy[i, t - 1] for i in ids)
+                prob += ft[t] <= ft[t - 1] - used + hits[t - 1] + 1
                 prob += ft[t] >= 1
+        if t_fh is not None:
+            prob += pulp.lpSum(by_id[i]["price"] * fh[i] for i in ids) <= \
+                bank[t_fh] + pulp.lpSum(cost[i] * s[i, t_fh] for i in ids)
         if o["max_hits"] is not None:
             prob += pulp.lpSum(hits[t] for t in T) <= o["max_hits"]
     else:
@@ -210,13 +251,10 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
     for cut in cuts:
         prob += pulp.lpSum(s[i, last] for i in cut if i in by_id) <= 14
 
-    solver = _solver(o["time_limit"])
-    prob.solve(solver)
-    if pulp.LpStatus[prob.status] not in ("Optimal",):
-        if pulp.LpStatus[prob.status] == "Not Solved" and pulp.value(prob.objective) is not None:
-            pass  # time limit hit with a feasible answer: still report it
-        else:
-            return None
+    prob.solve(_solver(o["time_limit"]))
+    status = pulp.LpStatus[prob.status]
+    if status != "Optimal" and not (status == "Not Solved" and pulp.value(prob.objective) is not None):
+        return None
 
     def on(var):
         return (var.value() or 0) > 0.5
@@ -225,17 +263,20 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
     prev = set(owned)
     for t, g in enumerate(gws):
         squad = [i for i in ids if on(s[i, t])]
-        xi = [i for i in squad if on(x[i, t])]
+        playing = [i for i in ids if on(play[i, t])]
+        xi = [i for i in playing if on(x[i, t])]
         cap = next(i for i in xi if on(c[i, t]))
         xp = lambda i: by_id[i]["xpts"].get(g, 0.0)
         vice = max((i for i in xi if i != cap), key=xp)
-        bench_gk = [i for i in squad if i not in xi and by_id[i]["pos"] == "GKP"]
-        bench_out = sorted((i for i in squad if i not in xi and by_id[i]["pos"] != "GKP"), key=lambda i: -xp(i))
+        bench_gk = [i for i in playing if i not in xi and by_id[i]["pos"] == "GKP"]
+        bench_out = sorted((i for i in playing if i not in xi and by_id[i]["pos"] != "GKP"), key=lambda i: -xp(i))
         bw = 1.0 if o["bench_boost_gw"] == g else o["bench_weight"]
         value = sum(xp(i) for i in xi) + xp(cap) * (2 if o["triple_captain_gw"] == g else 1) \
             + bw * sum(xp(i) for i in bench_gk + bench_out)
-        step = {"gw": g, "squad": squad, "xi": xi, "bench": bench_gk + bench_out,
-                "captain": cap, "vice": vice, "value": round(value, 2),
+        chip = ("bench_boost" if o["bench_boost_gw"] == g else "triple_captain" if o["triple_captain_gw"] == g
+                else "wildcard" if t == t_wc else "free_hit" if t == t_fh else None)
+        step = {"gw": g, "squad": squad, "playing": playing, "xi": xi, "bench": bench_gk + bench_out,
+                "captain": cap, "vice": vice, "value": round(value, 2), "chip": chip,
                 "xi_xpts": round(sum(xp(i) for i in xi), 2)}
         if rolling:
             step.update({"in": [i for i in ids if on(buy[i, t])], "out": [i for i in ids if on(sel[i, t])],
@@ -251,5 +292,4 @@ def _solve(pool, by_id, gws, owned, sell, o, cuts, rolling):
 
     hits_list = [p.get("hits", 0) for p in plan]
     total = sum(o["discount"] ** t * (p["value"] - HIT_COST * h) for t, (p, h) in enumerate(zip(plan, hits_list)))
-    return {"value": round(total, 2), "status": pulp.LpStatus[prob.status],
-            "final_squad": plan[-1]["squad"], "plan": plan}
+    return {"value": round(total, 2), "status": status, "final_squad": plan[-1]["squad"], "plan": plan}

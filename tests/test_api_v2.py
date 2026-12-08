@@ -57,3 +57,23 @@ def test_optimise_transfers_from_my_team(client):
 def test_optimise_bad_mode_is_a_400(client):
     r = client.post("/api/v2/optimise", json={"mode": "nonsense"})
     assert r.status_code == 400 and "Unknown mode" in r.get_json()["error"]
+
+
+def test_planner_route_and_saved_plans(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_v2, "PLANS_FILE", str(tmp_path / "plans.json"))
+    r = client.post("/api/v2/planner", json={"team_id": 123, "free_transfers": 1, "plan_horizon": 3})
+    body = r.get_json()
+    assert r.status_code == 200, body
+    assert body["board"][0]["gw"] == 15 and body["board"][-1]["gw"] == 38
+    plan = {"auto": True, "bench_boost_gw": 17, "moves": {}}
+    assert "A" in client.post("/api/v2/plans", json={"team_id": 123, "name": "A", "plan": plan}).get_json()
+    client.post("/api/v2/plans", json={"team_id": 123, "name": "B", "plan": plan})
+    client.post("/api/v2/plans", json={"team_id": 123, "name": "C", "plan": plan})
+    r = client.post("/api/v2/plans", json={"team_id": 123, "name": "D", "plan": plan})
+    assert r.status_code == 400
+    saved = client.get("/api/v2/plans?team_id=123").get_json()
+    assert set(saved) == {"A", "B", "C"} and saved["A"]["bench_boost_gw"] == 17
+    # reload + reprice: the saved plan feeds straight back into the planner
+    r = client.post("/api/v2/planner", json={"team_id": 123, "plan_horizon": 3, "plan": saved["A"]})
+    assert next(g for g in r.get_json()["board"] if g["gw"] == 17)["chip"] == "bench_boost"
+    assert set(client.delete("/api/v2/plans?team_id=123&name=A").get_json()) == {"B", "C"}
